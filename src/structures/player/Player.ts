@@ -15,9 +15,14 @@ import LiveStream from "../models/LiveStream";
 
 const wait = promisify(setTimeout);
 
+type PendingQueueAction =
+    | { type: "next"; position?: number }
+    | { type: "previous" };
+
 const defaultPlayerState = (): PlayerState => ({
     message: null,
-    seekDuration: 0
+    seekDuration: 0,
+    pendingQueueAction: null
 });
 
 interface PlayerState {
@@ -27,6 +32,8 @@ interface PlayerState {
     } | null;
 
     seekDuration: number;
+
+    pendingQueueAction: PendingQueueAction | null;
 }
 
 class Player {
@@ -47,6 +54,12 @@ class Player {
     volume: number = 100;
 
     state: PlayerState = defaultPlayerState();
+
+    private isTransitioning: boolean = false;
+
+    private messageVersion: number = 0;
+
+    private creatingMessageVersion: number | null = null;
 
     constructor(playerManager: PlayerManager, guildId: Snowflake, textChannel: SendableChannels) {
         this.playerManager = playerManager;
@@ -156,21 +169,41 @@ class Player {
                      * If the Idle state is entered from a non-Idle state, it means that an audio resource has finished playing.
                      * The queue is then processed to start playing the next track, if one is available.
                      */
-                    // State
-                    if (this.queue.repeatMode !== RepeatMode.ONE) this.closeMessage(false);
+                    this.isTransitioning = true;
+                    try {
+                        const pendingAction = this.state.pendingQueueAction;
+                        this.state.pendingQueueAction = null;
 
-                    this.state.seekDuration = 0;
+                        const shouldKeepMessage = this.queue.repeatMode === RepeatMode.ONE && pendingAction?.type !== "previous";
 
-                    // Queue
-                    if (this.queue.lock) this.queue.next(true);
-                    else this.queue.lock = true;
+                        // State
+                        if (!shouldKeepMessage) await this.closeMessage(false);
 
-                    // Player
-                    this.play();
+                        this.state.seekDuration = 0;
+
+                        if (!this.audioPlayer) return;
+
+                        // Queue
+                        if (pendingAction?.type === "previous") {
+                            this.queue.previous();
+                        }
+                        else if (pendingAction?.type === "next") {
+                            this.queue.next(pendingAction.position);
+                        }
+                        else {
+                            this.queue.next();
+                        }
+
+                        // Player
+                        await this.startPlayback();
+                    }
+                    finally {
+                        this.isTransitioning = false;
+                    }
                 } else if (newState.status === AudioPlayerStatus.Playing) {
                     // If the Playing state has been entered, then a new track has started playback.
                     // State
-                    if (!this.state.message) this.createMessage();
+                    if (!this.state.message && this.creatingMessageVersion === null) await this.createMessage();
                 }
             });
 
@@ -199,6 +232,19 @@ class Player {
      * @returns
      */
     async play(item?: QueueableAudioMedia): Promise<void> {
+        if (!this.audioPlayer) return;
+        if (!item && this.isTransitioning) return;
+
+        this.isTransitioning = true;
+        try {
+            await this.startPlayback(item);
+        }
+        finally {
+            this.isTransitioning = false;
+        }
+    }
+
+    private async startPlayback(item?: QueueableAudioMedia): Promise<void> {
         if (!this.audioPlayer) return;
 
         if (item) {
@@ -248,13 +294,15 @@ class Player {
                 item.streamURL = streamURL!;
             }
             else {
-                this.queue.next(true);
-                this.play();
+                this.queue.next();
+                await this.startPlayback();
 
                 // Skipped Embed
                 return;
             }
         }
+
+        if (!this.audioPlayer) return;
 
         const stream = this.createFFmpegStream(streamURL);
 
@@ -301,9 +349,9 @@ class Player {
      * @param position
      */
     skipToNext(position?: number) {
-        if (!this.audioPlayer) return;
+        if (!this.audioPlayer || this.audioPlayer.state.status === AudioPlayerStatus.Idle) return;
 
-        this.queue.next(false, position);
+        this.state.pendingQueueAction = { type: "next", position };
         this.stop();
     }
 
@@ -311,9 +359,9 @@ class Player {
      * Skips to the previous item in the queue
      */
     skipToPrevious() {
-        if (!this.audioPlayer) return;
+        if (!this.audioPlayer || this.audioPlayer.state.status === AudioPlayerStatus.Idle) return;
 
-        this.queue.previous(false);
+        this.state.pendingQueueAction = { type: "previous" };
         this.stop();
     }
 
@@ -452,36 +500,75 @@ class Player {
     async createMessage(): Promise<void> {
         if (this.state.message) await this.closeMessage(true);
 
-        const embed = createPlayerEmbed(this);
-        const actionRows = createPlayerActionRows(this);
+        if (this.queue.isEmpty()) return;
 
-        const message = await this.textChannel.send({ embeds: [embed], components: actionRows });
+        const version = ++this.messageVersion;
+        this.creatingMessageVersion = version;
 
-        const updater = setInterval(async () => {
+        try {
             const embed = createPlayerEmbed(this);
             const actionRows = createPlayerActionRows(this);
 
-            this.state.message!.message.edit({ embeds: [embed], components: actionRows });
-        }, 1000);
+            const message = await this.textChannel.send({ embeds: [embed], components: actionRows });
 
-        this.state.message = {
-            message: message,
-            updater: updater
+            if (version !== this.messageVersion) {
+                await message.delete().catch(() => {});
+                return;
+            }
+
+            const updater = setInterval(async () => {
+                if (version !== this.messageVersion || !this.state.message || this.queue.isEmpty()) {
+                    clearInterval(updater);
+                    return;
+                }
+
+                const embed = createPlayerEmbed(this);
+                const actionRows = createPlayerActionRows(this);
+
+                try {
+                    await message.edit({ embeds: [embed], components: actionRows });
+                }
+                catch {
+                    // Ignore transient Discord API edit errors
+                }
+            }, 1000);
+
+            this.state.message = {
+                message: message,
+                updater: updater
+            };
+        }
+        finally {
+            if (this.creatingMessageVersion === version) {
+                this.creatingMessageVersion = null;
+            }
         }
     }
 
     private async closeMessage(_delete: boolean): Promise<void> {
-        if (!this.state.message) return;
+        this.messageVersion++;
+        this.creatingMessageVersion = null;
 
-        const embed = createPlayerEmbed(this);
-        const actionRows = createPlayerActionRows(this);
+        const currentMessage = this.state.message;
+        if (!currentMessage) return;
 
-        await this.state.message.message.edit({ embeds: [embed], components: actionRows });
-
-        if (_delete) await this.state.message.message.delete();
-        clearInterval(this.state.message.updater);
-
+        clearInterval(currentMessage.updater);
         this.state.message = null;
+
+        try {
+            if (_delete) {
+                await currentMessage.message.delete();
+            }
+            else if (!this.queue.isEmpty()) {
+                const embed = createPlayerEmbed(this);
+                const actionRows = createPlayerActionRows(this);
+
+                await currentMessage.message.edit({ embeds: [embed], components: actionRows });
+            }
+        }
+        catch {
+            // Ignore errors if the message was already deleted or cannot be edited
+        }
     }
 }
 
