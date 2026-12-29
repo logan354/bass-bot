@@ -10,8 +10,6 @@ export default class Queue {
 
     repeatMode: RepeatMode = RepeatMode.OFF;
 
-    lock: boolean = true;
-
     nextVoteList: User[] = [];
 
     previousVoteList: User[] = [];
@@ -50,7 +48,7 @@ export default class Queue {
      * @param position
      * @returns 
      */
-    next(lock: boolean, position?: number) {
+    next(position?: number) {
         if (this.isEmpty()) return;
 
         if (position && position < 1) return;
@@ -83,15 +81,13 @@ export default class Queue {
         if (this.repeatMode !== RepeatMode.ONE) {
             this.previousItems.unshift(currentItem);
         }
-
-        this.lock = lock;
     }
 
     /**
      * Move to the next item in the previous queue
      * @returns 
      */
-    previous(lock: boolean) {
+    previous() {
         if (this.isEmpty() || this.isPreviousEmpty()) return;
 
         const currentItem = this.items[0];
@@ -105,8 +101,6 @@ export default class Queue {
             this.items.unshift(previousItem);
             this.previousItems.shift();
         }
-
-        this.lock = lock;
     }
 
     /**
